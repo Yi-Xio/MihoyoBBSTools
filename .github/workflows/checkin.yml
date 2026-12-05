@@ -84,6 +84,7 @@ jobs:
         env:
           ACCOUNT_STATUS: ${{ steps.checkin.outputs.status }}
           ACCOUNT_OUTCOME: ${{ steps.checkin.outcome }}
+          ACCOUNT_PROGRESS: ${{ steps.checkin.outputs.progress }}
         run: |
           case "$ACCOUNT_STATUS:$ACCOUNT_OUTCOME" in
             completed:success) result='执行结束' ;;
@@ -92,4 +93,9 @@ jobs:
             *:skipped) result='未执行（环境准备失败）' ;;
             *) result='进程异常' ;;
           esac
-          printf '%s\n\n%s\n' '### 签到执行' "$result" >> "$GITHUB_STEP_SUMMARY"
+          {
+            printf '%s\n\n%s\n' '### 签到执行' "$result"
+            if [[ -n "$ACCOUNT_PROGRESS" ]]; then
+              printf '\n%s\n' "$ACCOUNT_PROGRESS"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -9,14 +9,16 @@ from configparser import ConfigParser
 from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic_ns
 from typing import TYPE_CHECKING, cast
 
 import yaml
 
 from actions_checkin import load_accounts
+from actions_progress import render_progress
 
 if TYPE_CHECKING:
-    from typing import Dict
+    from typing import Dict, Tuple
 
 ACCOUNT_TIMEOUT_SECONDS = 240
 BOT_TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
@@ -43,24 +45,28 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("account", type=int)
     arguments = parser.parse_args()
-    status = _run_account(arguments.account)
+    status, progress = _run_account(arguments.account)
     try:
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
             output.write(f"status={status}\n")
+            if progress:
+                output.write(
+                    f"progress<<CHECKIN_PROGRESS\n{progress}\nCHECKIN_PROGRESS\n"
+                )
     except (KeyError, OSError):
         print("无法输出账号执行状态。", file=sys.stderr)
         return 1
     return 0 if status == RunStatus.COMPLETED else 1
 
 
-def _run_account(index: int) -> RunStatus:
+def _run_account(index: int) -> Tuple[RunStatus, str]:
     token = os.environ.pop("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.pop("TELEGRAM_CHAT_ID", "").strip()
     try:
         configuration = _account_config(index)
         push_config = _push_config(token, chat_id)
     except ValueError:
-        return RunStatus.CONFIG_ERROR
+        return RunStatus.CONFIG_ERROR, ""
 
     project = Path(__file__).resolve().parents[2]
     try:
@@ -71,32 +77,45 @@ def _run_account(index: int) -> RunStatus:
             )
             with (directory / "push.ini").open("w", encoding="utf-8") as file:
                 push_config.write(file)
-            environment = {
-                key: os.environ[key]
-                for key in ("PATH", "LANG", "LC_ALL", "GITHUB_ACTIONS")
-                if key in os.environ
-            }
-            environment.update(
-                AutoMihoyoBBS_config_path=str(directory),
-                AutoMihoyoBBS_push_path=str(directory),
-                MIHOYO_ACTIONS_CHECKIN="1",
-            )
-            result = subprocess.run(
-                [sys.executable, str(project / "main.py")],
-                cwd=project,
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=ACCOUNT_TIMEOUT_SECONDS,
-                check=False,
-            )
-    except subprocess.TimeoutExpired:
-        return RunStatus.TIMED_OUT
+            return _run_upstream(project, directory)
     except (OSError, ValueError, RecursionError, yaml.YAMLError):
-        return RunStatus.PROCESS_ERROR
+        return RunStatus.PROCESS_ERROR, ""
 
-    return RunStatus.PROCESS_ERROR if result.returncode else RunStatus.COMPLETED
+
+def _run_upstream(project: Path, directory: Path) -> Tuple[RunStatus, str]:
+    progress = directory / "progress.log"
+    environment = {
+        key: os.environ[key]
+        for key in ("PATH", "LANG", "LC_ALL", "GITHUB_ACTIONS")
+        if key in os.environ
+    }
+    environment.update(
+        AutoMihoyoBBS_config_path=str(directory),
+        AutoMihoyoBBS_push_path=str(directory),
+        MIHOYO_ACTIONS_CHECKIN="1",
+        MIHOYO_CHECKIN_PROGRESS=str(progress),
+    )
+    started = monotonic_ns()
+    try:
+        result = subprocess.run(
+            [sys.executable, str(project / "main.py")],
+            cwd=project,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=ACCOUNT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        status = RunStatus.TIMED_OUT
+    except OSError:
+        status = RunStatus.PROCESS_ERROR
+    else:
+        status = RunStatus.PROCESS_ERROR if result.returncode else RunStatus.COMPLETED
+    return status, render_progress(
+        progress, started, monotonic_ns(), interrupted=status != RunStatus.COMPLETED
+    )
 
 
 def _account_config(index: int) -> Dict[str, object]:

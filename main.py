@@ -15,6 +15,7 @@ import gamecheckin
 import hoyo_checkin
 import web_activity
 import os_cloudgames
+from checkin_progress import record_stage
 from loghelper import log, clear_push_message, drain_push_message
 from error import CookieError, StokenError
 
@@ -69,57 +70,62 @@ def run_mihoyobbs() -> bool:
     raise_stoken = False
 
     if config.config["mihoyobbs"]["enable"]:
-        if config.config["account"]["stoken"] == "StokenError":
-            log.push("米游社：账号 Stoken 异常", level=logging.ERROR)
-            raise_stoken = True
-        else:
-            try:
-                mihoyobbs.Mihoyobbs().run_task()
-            except StokenError:
+        with record_stage("community"):
+            if config.config["account"]["stoken"] == "StokenError":
+                log.push("米游社：账号 Stoken 异常", level=logging.ERROR)
                 raise_stoken = True
+            else:
+                try:
+                    mihoyobbs.Mihoyobbs().run_task()
+                except StokenError:
+                    raise_stoken = True
     return raise_stoken
 
 
 def run_cn_tasks() -> None:
     """执行国服任务"""
     if config.config["games"]['cn']["enable"]:
-        gamecheckin.run_task()
+        with record_stage("games"):
+            gamecheckin.run_task()
     if config.config["cloud_games"]['cn']["enable"]:
-        log.info("正在进行云游戏签到")
-        cloudgames.run_task()
+        with record_stage("games"):
+            log.info("正在进行云游戏签到")
+            cloudgames.run_task()
 
 
 def run_os_tasks() -> None:
     """执行国际服任务"""
     if config.config["games"]['os']["enable"]:
-        hoyo_checkin.run_task()
+        with record_stage("games"):
+            hoyo_checkin.run_task()
     if config.config["cloud_games"]['os']["enable"]:
-        log.info("正在进行云游戏国际版签到")
-        os_cloudgames.run_task()
+        with record_stage("games"):
+            log.info("正在进行云游戏国际版签到")
+            os_cloudgames.run_task()
 
 
 def run_web_activity() -> None:
     """执行网页活动任务"""
     if config.config["web_activity"]['enable']:
-        log.info("正在进行米游社网页活动任务")
-        web_activity.run_task()
+        with record_stage("web"):
+            log.info("正在进行米游社网页活动任务")
+            web_activity.run_task()
 
 
 def main() -> Tuple[int, str]:
     """主执行函数"""
-    check_github_actions()
+    with record_stage("initialize"):
+        check_github_actions()
+        clear_push_message()
+        success, msg = initialize_config()
+        if not success:
+            return StatusCode.FAILURE.value, msg
+        tools.refresh_lifecycle_id()
 
-    clear_push_message()
-
-    success, msg = initialize_config()
-    if not success:
-        return StatusCode.FAILURE.value, msg
-    tools.refresh_lifecycle_id()
-
-    handle_login()
-
-    if config.config["account"]["cookie"] == "CookieError":
-        raise CookieError('Cookie expires')
+    with record_stage("credentials"):
+        handle_login()
+        if config.config["account"]["cookie"] == "CookieError":
+            raise CookieError('Cookie expires')
 
     # 执行各模块任务
     raise_stoken = run_mihoyobbs()
@@ -151,7 +157,8 @@ def task_run() -> None:
         push_message = "\n".join(filter(None, [drain_push_message(), f"账号 Stoken 出错！\n{e}"]))
         log.error("账号 Stoken 有问题！")
 
-    push.push(status_code, push_message)
+    with record_stage("telegram"):
+        push.push(status_code, push_message)
 
 
 if __name__ == "__main__":

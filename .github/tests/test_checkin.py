@@ -20,12 +20,23 @@ import main_multi
 import os_cloudgames
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Dict, List
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 SOURCE = SCRIPTS.parents[1]
 ACCOUNT_TEMPLATE = SOURCE / "config" / "config.yaml.example"
 BOT_TOKEN = "123:fixture-private-token"
+FIXTURE_UID = "647928451"
+PRIVATE_MARKERS = (
+    FIXTURE_UID,
+    BOT_TOKEN,
+    "fixture-cookie",
+    "fixture-stoken",
+    "fixture-mid",
+    "fixture-private-alias",
+    "fixture-raw-",
+)
 
 
 @pytest.fixture
@@ -110,7 +121,7 @@ def test_matrix_jobs_use_the_native_telegram_flow(
     workflow: Dict[str, object], tmp_path: Path, account_config: Dict[str, object]
 ) -> None:
     """
-    Observe native Telegram payloads from the valid Jobs around an invalid entry.
+    Report community timings and send native notifications for valid Jobs.
     """
     _copy_scripts(tmp_path)
     (tmp_path / "main.py").write_text(
@@ -127,14 +138,33 @@ import httpx
 sys.dont_write_bytecode = True
 sys.path.insert(0, {str(SOURCE)!r})
 import config
+import mihoyobbs
 import push
 
+queries = 0
+
 def send(request):
+    global queries
+    if request.url.path.endswith("/getUserMissionsState"):
+        queries += 1
+        remaining = 40 if queries < 3 else 0
+        return httpx.Response(200, json={{"message": "OK", "retcode": 0, "data": {{
+            "can_get_points": remaining, "already_received_points": 40 - remaining,
+            "total_points": 100, "states": [],
+        }}}})
+    if request.url.path.endswith("/getForumPostList"):
+        entries = [{{"post": {{"subject": str(index), "post_id": index}}}} for index in range(5)]
+        return httpx.Response(200, json={{"data": {{"list": entries}}}})
     directory = Path(os.environ["AutoMihoyoBBS_config_path"])
     assert directory == Path(os.environ["AutoMihoyoBBS_push_path"])
     assert directory.stat().st_mode & 0o077 == 0
     assert (directory / "config.yaml").stat().st_mode & 0o077 == 0
     assert (directory / "push.ini").stat().st_mode & 0o077 == 0
+    progress = Path(os.environ["MIHOYO_CHECKIN_PROGRESS"])
+    assert progress.parent == directory
+    assert progress.stat().st_mode & 0o077 == 0
+    trace = progress.read_text()
+    assert not any(marker in trace for marker in {PRIVATE_MARKERS!r})
     assert not {{"GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "MIHOYO_ACCOUNTS",
                  "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"}} & os.environ.keys()
     payload = parse_qs(request.content.decode())
@@ -148,16 +178,38 @@ def send(request):
     return httpx.Response(200, json={{"ok": True}})
 
 with httpx.Client(transport=httpx.MockTransport(send)) as client:
+    mihoyobbs.http = client
+    mihoyobbs.wait = lambda: None
+    mihoyobbs.random.choice = lambda posts: posts.pop(0)
     push.get_new_session = lambda: client
-    print("fixture-raw-stdout")
-    print("fixture-raw-stderr", file=sys.stderr)
+    print("fixture-raw-stdout", {FIXTURE_UID!r})
+    print("fixture-raw-stderr", {FIXTURE_UID!r}, file=sys.stderr)
     runpy.run_path({str(SOURCE / "main.py")!r}, run_name="__main__")
 """,
         encoding="utf-8",
     )
     accounts = json.dumps(
         [
-            {"alias": "fixture-private-alias", "config": account_config},
+            {
+                "alias": "fixture-private-alias",
+                "config": {
+                    **account_config,
+                    "account": {
+                        "cookie": "token=fixture-cookie;ltoken=fixture;cookie_token=fixture",
+                        "stuid": FIXTURE_UID,
+                        "stoken": "v2_fixture-stoken",
+                        "mid": "fixture-mid",
+                    },
+                    "mihoyobbs": {
+                        "enable": True,
+                        "checkin_list": [1],
+                        "checkin": False,
+                        "read": False,
+                        "like": False,
+                        "share": False,
+                    },
+                },
+            },
             {"config": {"account": {"cookie": "fixture-invalid-account"}}},
             {
                 "config": {
@@ -207,13 +259,23 @@ with httpx.Client(transport=httpx.MockTransport(send)) as client:
             "",
             "",
         )
-        assert output.read_text(encoding="utf-8") == f"status={status}\n"
+        progress = _read_progress(output, status)
         outcome = "failure" if exit_code else "success"
-        _assert_summary(workflow, summary, status, outcome, label)
+        _assert_summary(workflow, summary, status, outcome, label, progress)
+        published = summary.read_text(encoding="utf-8")
+        assert not any(marker in published for marker in PRIVATE_MARKERS)
+        if index == 1:
+            for stage in ("查询任务状态", "获取与筛选帖子", "执行社区任务"):
+                assert progress.count(f"| 米游社任务 / {stage} |") == 1
+            assert "| Telegram 推送 |" in progress
+            assert "游戏签到" not in progress
+            assert "网页活动" not in progress
 
     received = (tmp_path / "received.json").read_text(encoding="utf-8").splitlines()
     first, second = map(json.loads, received)
-    assert first[1:] == ["token=fixture-cookie", "「米游社签到」执行成功!\r\n"]
+    assert "token=fixture-cookie" in first[1].strip(";").split(";")
+    assert first[2].startswith("「米游社签到」执行成功!\r\n")
+    assert "今天已经获得 40 个米游币" in first[2]
     assert second[1:] == [
         "token=second-fixture-cookie",
         "「米游社签到」执行失败!\r\nConfig 未启用！",
@@ -222,12 +284,26 @@ with httpx.Client(transport=httpx.MockTransport(send)) as client:
     assert all(not Path(directory).exists() for directory in (first[0], second[0]))
 
 
+def _read_progress(output: Path, status: str) -> str:
+    data = output.read_text(encoding="utf-8")
+    assert not any(marker in data for marker in PRIVATE_MARKERS)
+    header, _, block = data.partition("\n")
+    assert header == f"status={status}"
+    if block:
+        assert block.startswith("progress<<CHECKIN_PROGRESS\n")
+        assert block.endswith("\nCHECKIN_PROGRESS\n")
+    return block.removeprefix("progress<<CHECKIN_PROGRESS\n").removesuffix(
+        "\nCHECKIN_PROGRESS\n"
+    )
+
+
 def _assert_summary(
     workflow: Dict[str, object],
     summary: Path,
     status: str,
     outcome: str,
     expected: str,
+    progress: str = "",
 ) -> None:
     process = _run_step(
         workflow,
@@ -236,17 +312,45 @@ def _assert_summary(
         SOURCE,
         ACCOUNT_STATUS=status,
         ACCOUNT_OUTCOME=outcome,
+        ACCOUNT_PROGRESS=progress,
         GITHUB_STEP_SUMMARY=str(summary),
     )
     assert (process.returncode, process.stdout, process.stderr) == (0, "", "")
-    assert summary.read_text(encoding="utf-8") == f"### 签到执行\n\n{expected}\n"
+    content = f"### 签到执行\n\n{expected}\n"
+    if progress:
+        content += f"\n{progress}\n"
+    assert summary.read_text(encoding="utf-8") == content
 
 
 @pytest.mark.parametrize(
-    ("child_code", "status", "summary"),
+    ("child_code", "status", "summary", "position"),
     [
-        ("time.sleep(60)", "timed-out", "执行超时"),
-        ("raise RuntimeError('fixture exception')", "process-error", "进程异常"),
+        (
+            'with record_stage("community"), record_stage("community-posts"):\n'
+            "    time.sleep(60)",
+            "timed-out",
+            "执行超时",
+            "米游社任务 / 获取与筛选帖子",
+        ),
+        (
+            'with record_stage("telegram"):\n    time.sleep(60)',
+            "timed-out",
+            "执行超时",
+            "Telegram 推送",
+        ),
+        (
+            "raise RuntimeError('fixture exception')",
+            "process-error",
+            "进程异常",
+            "阶段未知",
+        ),
+        (
+            'with record_stage("community"), record_stage("community-query"):\n'
+            "    raise RuntimeError('fixture exception')",
+            "process-error",
+            "进程异常",
+            "米游社任务 / 查询任务状态",
+        ),
     ],
 )
 def test_failing_job_publishes_safe_execution_status(
@@ -258,6 +362,7 @@ def test_failing_job_publishes_safe_execution_status(
     child_code: str,
     status: str,
     summary: str,
+    position: str,
 ) -> None:
     """
     Kill a hanging process, remove its private directory, and publish its status.
@@ -265,9 +370,12 @@ def test_failing_job_publishes_safe_execution_status(
     scripts = _copy_scripts(tmp_path)
     marker = tmp_path / "started"
     (tmp_path / "main.py").write_text(
-        f"import os, time\nfrom pathlib import Path\n"
+        f"import os, sys, time\nfrom pathlib import Path\n"
+        f"sys.dont_write_bytecode = True\n"
+        f"sys.path.insert(0, {str(SOURCE)!r})\n"
+        f"from checkin_progress import record_stage\n"
         f"Path({str(marker)!r}).write_text(os.environ['AutoMihoyoBBS_config_path'])\n"
-        f"print('fixture-private-output', flush=True)\n{child_code}\n",
+        f"print({FIXTURE_UID!r}, flush=True)\n{child_code}\n",
         encoding="utf-8",
     )
     output = tmp_path / "status"
@@ -313,8 +421,47 @@ def test_failing_job_publishes_safe_execution_status(
     assert capfd.readouterr() == ("", "")
     directory = Path(marker.read_text(encoding="utf-8"))
     assert not directory.exists()
-    assert output.read_text(encoding="utf-8") == f"status={status}\n"
-    _assert_summary(workflow, tmp_path / "summary", status, "failure", summary)
+    progress = _read_progress(output, status)
+    assert f"中断位置 · {position}" in progress
+    if status == "timed-out":
+        assert f"| {position} |" in progress
+        assert "本次进入后" in progress
+    _assert_summary(
+        workflow, tmp_path / "summary", status, "failure", summary, progress
+    )
+
+
+def test_summary_aggregates_stage_times_and_ignores_invalid_records(
+    tmp_path: Path,
+) -> None:
+    """
+    Accumulate repeated work while discarding extra fields and partial records.
+    """
+    events = tmp_path / "progress.log"
+    events.write_text(
+        "10000000000 start community\n"
+        "11000000000 start community-query\n"
+        "12300000000 end community-query\n"
+        f"13000000000 start {FIXTURE_UID}\n"
+        f"14000000000 start telegram {FIXTURE_UID}\n"
+        "15000000000 start community-query\n"
+        "16900000000 end community-query\n"
+        "17000000000 start community-posts\n"
+        "19000000000 end community",
+        encoding="ascii",
+    )
+    report = runpy.run_path(str(SCRIPTS / "actions_progress.py"))["render_progress"]
+    render = cast("Callable[..., str]", report)
+    summary = render(events, 10_000_000_000, 20_000_000_000, interrupted=True)
+    assert summary == (
+        "总耗时 10 秒\n\n"
+        "中断位置 · 米游社任务 / 获取与筛选帖子（本次进入后 3 秒）\n\n"
+        "| 阶段 | 耗时 |\n"
+        "| --- | ---: |\n"
+        "| 米游社任务 | 10 秒 |\n"
+        "| 米游社任务 / 查询任务状态 | 3 秒 |\n"
+        "| 米游社任务 / 获取与筛选帖子 | 3 秒 |"
+    )
 
 
 @pytest.mark.parametrize(

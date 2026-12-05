@@ -18,6 +18,8 @@
 
 在 **Actions → 米游社签到 → Run workflow** 可手动运行。默认分支 `master` 的定时配置为每天北京时间 07:30。工作流为每个账号生成独立 Job，每次执行一个。单个入口最多运行四分钟，失败或超时后其余账号继续执行。[GitHub 定时触发](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
-每个账号通过上游 `main.py` 生成并发送原版 Telegram 通知。公开 Summary 只显示该账号的进程状态。绿色 Job 表示上游进程正常退出，任务结果以私聊回执为准。进程在推送前结束时，可在账号的 Summary 查看超时或异常。
+每个账号通过上游 `main.py` 生成并发送原版 Telegram 通知。绿色 Job 表示上游进程正常退出，任务结果以私聊回执为准。
+
+账号 Job 的 Summary 显示进程状态、总耗时以及本次进入的阶段和子阶段。米游社任务的耗时包含查询任务状态、获取与筛选帖子、执行社区任务的耗时。同一阶段多次进入时合计耗时。超时会标出中断位置和当次进入后经过的时间，缺少定位记录时显示「阶段未知」。诊断输出限于账号序号、固定阶段名、状态和秒数。UID、凭据和接口回执均不进入诊断记录。
 
 可在运行页面单独重跑某个账号的 Job。账号 Job 启动时读取当时的 Secret，重跑沿用原序号。建议等当前批次结束后再调整数组顺序或删减账号，调整后手动启动新一轮。[GitHub Secrets 读取时间](https://docs.github.com/en/actions/reference/security/secrets#when-github-actions-reads-secrets) · [GitHub 重跑文档](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs#re-running-a-specific-job-in-a-workflow)

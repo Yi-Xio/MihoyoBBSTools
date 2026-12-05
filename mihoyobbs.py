@@ -8,6 +8,7 @@ import config
 import login
 import setting
 import tools
+from checkin_progress import record_stage
 from error import StokenError
 from loghelper import log
 from request import http
@@ -66,7 +67,8 @@ class Mihoyobbs:
             "like_num": 5,
             "share": False
         }
-        self.get_tasks_list()
+        with record_stage("community-query"):
+            self.get_tasks_list()
         # 如果这三个任务都做了就没必要获取帖子了
         if self.task_do["read"] and self.task_do["like"] and self.task_do["share"]:
             pass
@@ -149,6 +151,7 @@ class Mihoyobbs:
                         f" {self.today_get_coins} 个米游币")
 
     # 获取要帖子列表
+    @record_stage("community-posts")
     def get_list(self) -> list:
         choice_post_list = []
         log.info("正在获取帖子列表......")
@@ -291,10 +294,12 @@ class Mihoyobbs:
             if i > 0:
                 wait()
                 self.refresh_list()
-            if self.bbs_config["checkin"]:
-                self.signing()
-            self.post_task()
-            self.get_tasks_list()
+            with record_stage("community-execute"):
+                if self.bbs_config["checkin"]:
+                    self.signing()
+                self.post_task()
+            with record_stage("community-query"):
+                self.get_tasks_list()
             i += 1
         log.push(f"今天已经获得 {self.today_have_get_coins} 个米游币")
         log.push(f"还能获得 {self.today_get_coins} 个米游币")
